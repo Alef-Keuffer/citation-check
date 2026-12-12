@@ -7,7 +7,7 @@ description: Citation check of the report against the cited books and pages them
 
 Report only: every file stays as it is.
 
-A citation's **source** is what `cite.py` gives for it: the book in the main checkout's `docs/books/` that prints the ISBN from `report/references.bib`, or the page at the entry's `url`. Check each citation against its source, and rest each verdict on a **verbatim** passage that `cite.py quote` accepts. When `cite.py` can't give the source, the citation is **unchecked**: report it with the reason the script gave.
+A citation's **source** is what `cite.py` gives for it: the PDF in the main checkout's `docs/books/` that prints the ISBN from `report/references.bib` or that the entry's `file` field names, or the page at the entry's `url`. Check each citation against its source, and rest each verdict on a **verbatim** passage that `cite.py quote` accepts. When `cite.py` can't give the source, the citation is **unchecked**: report it with the reason the script gave.
 
 The script is `cite.py` in this skill's directory, `~/.claude/skills/citation-check/cite.py`. Run it from anywhere in the report's repo or a worktree. It prints its usage when run with no arguments.
 

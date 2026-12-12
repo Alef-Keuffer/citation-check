@@ -15,6 +15,7 @@ from pathlib import Path
 Source = namedtuple('Source', 'name unit outline pages')
 NUMBER = re.compile(r'(?:chapter\s+)?(\d+(?:\.\d+)*)\.?(?=[\s:]|$)', re.I)
 LOCATOR = re.compile(r'(?:chs?|secs?)\.\s*(\d+(?:\.\d+)*)(?:\s*[–-]\s*(\d+(?:\.\d+)*))?')
+SLIDES = re.compile(r'slides?\s+(\d+)(?:\s*[–-]\s*(\d+))?')  # a lecture deck: slide N is PDF page N
 CITATION = re.compile(r'\[([^\[\]]*@[^\[\]]*)\]')
 
 
@@ -49,17 +50,22 @@ def front_digits(pdf):
 
 @functools.cache
 def source(key):
-    """KEY's source: the PDF in docs/books that prints the entry's ISBN, or the page at the entry's url."""
+    """KEY's source: the PDF in docs/books that prints the entry's ISBN or is named by its file field, or the page at its url."""
     entry = bib().get(key)
     if entry is None:
         raise Fail(f'{key} is not in report/references.bib')
-    if 'isbn' in entry:
+    if 'isbn' in entry or 'file' in entry:
         # docs/books is untracked, so a worktree has none: read the main checkout's.
         books = git_path('--git-common-dir').parent / 'docs/books'
-        isbn = re.sub(r'\D', '', entry['isbn'])
-        pdf = next((p for p in sorted(books.glob('*.pdf')) if isbn in front_digits(p)), None)
-        if pdf is None:
-            raise Fail(f'no PDF in {books} prints ISBN {entry["isbn"]}')
+        if 'file' in entry:
+            pdf = books / entry['file']
+            if not pdf.is_file():
+                raise Fail(f'no {pdf}')
+        else:
+            isbn = re.sub(r'\D', '', entry['isbn'])
+            pdf = next((p for p in sorted(books.glob('*.pdf')) if isbn in front_digits(p)), None)
+            if pdf is None:
+                raise Fail(f'no PDF in {books} prints ISBN {entry["isbn"]}')
         xml = run('pdftohtml', '-xml', '-i', '-q', '-stdout', '-f', '1', '-l', '1', str(pdf))
         outline, depth = [], 0
         for m in re.finditer(r'<(/?)outline>|<item page="(\d+)">(.*?)</item>', xml):
@@ -73,7 +79,7 @@ def source(key):
         lines = [re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', line) for line in md.splitlines()]
         outline = [(len(m[1]), m[2], i) for i, line in enumerate(lines, 1) if (m := re.match(r'(#+) (.*)', line))]
         return Source(entry['url'], 'lines', outline, lines)
-    raise Fail(f'{key} has neither an isbn nor a url in report/references.bib')
+    raise Fail(f'{key} has no isbn, file or url in report/references.bib')
 
 
 def number(title):
@@ -98,16 +104,27 @@ def span(outline, n, end, exact):
     return first, end
 
 
-def locate(key, locator=''):
-    """KEY's source, and the first and last page LOCATOR cites: all of it when there is no locator."""
-    src = source(key)
+def pages(src, locator):
+    """The first and last page of SRC that LOCATOR cites: all of it when there is no locator."""
+    end = len(src.pages)
     if not locator:
-        return src, 1, len(src.pages)
+        return 1, end
+    if m := SLIDES.fullmatch(locator.strip()):
+        first, last = int(m[1]), int(m[2] or m[1])
+        if not 1 <= first <= last <= end:
+            raise Fail(f'the source has slides 1-{end}')
+        return first, last
     m = LOCATOR.fullmatch(locator.strip())
     if not m:
-        raise Fail(f'cite.py reads only ch., chs., sec. and secs.; find "{locator}" in `cite.py text {key}`')
-    exact, end = src.unit == 'lines', len(src.pages)
-    return src, span(src.outline, m[1], end, exact)[0], span(src.outline, m[2] or m[1], end, exact)[1]
+        raise Fail(f'cite.py reads only ch., chs., sec., secs., slide and slides; find "{locator}" in `cite.py text`')
+    exact = src.unit == 'lines'
+    return span(src.outline, m[1], end, exact)[0], span(src.outline, m[2] or m[1], end, exact)[1]
+
+
+def locate(key, locator=''):
+    """KEY's source, and the first and last page LOCATOR cites."""
+    src = source(key)
+    return src, *pages(src, locator)
 
 
 def norm(text):
@@ -201,6 +218,14 @@ def self_test():
     except Fail:
         pass
     assert LOCATOR.fullmatch('secs. 2.2.2–2.2.4').groups() == ('2.2.2', '2.2.4')
+    deck = Source('slides', 'PDF pp.', [], ['title', 'two', 'three', 'four'])
+    assert pages(deck, 'slide 2') == (2, 2)
+    assert pages(deck, 'slides 2–3') == (2, 3)
+    try:
+        pages(deck, 'slide 5')
+        raise AssertionError('a missing slide resolved')
+    except Fail:
+        pass
     assert norm('Plan to re-\nsolve all “TBDs” ﬁrst') == norm('plan to resolve all TBDs first')
     src = Source('book', 'PDF pp.', nested, ['', 'Essential text', 'Defined: plan to resolve all TBDs first'])
     assert where(src, 'plan to resolve all TBDs first') == 'PDF pp. 3: PART I > CHAPTER 1: Essential > Defined'
