@@ -7,11 +7,11 @@ Usage, from anywhere in the repo:
   cite.py quote KEY LOCATOR QUOTE   exits 0 if QUOTE is verbatim in that text; otherwise says where in the source it is
   cite.py --self-test
 """
-import functools, html, os, re, subprocess, sys, unicodedata
+import functools, html, os, re, subprocess, sys, tempfile, unicodedata
 from collections import namedtuple
 from pathlib import Path
 
-# outline: (depth, title, first page) per entry, in order. HTML has a page per line.
+# outline: (depth, title, first page) per entry, in order. A web page or EPUB has a page per line.
 Source = namedtuple('Source', 'name unit outline pages')
 NUMBER = re.compile(r'(?:chapter\s+)?(\d+(?:\.\d+)*)\.?(?=[\s:]|$)', re.I)
 LOCATOR = re.compile(r'(?:chs?|secs?)\.\s*(\d+(?:\.\d+)*)(?:\s*[–-]\s*(\d+(?:\.\d+)*))?')
@@ -43,29 +43,57 @@ def bib():
 
 
 @functools.cache
-def front_digits(pdf):
-    """The digits on the PDF's first 20 pages, where a book prints its ISBN."""
-    return re.sub(r'\D', '', run('pdftotext', '-l', '20', str(pdf), '-'))
+def front_digits(book):
+    """The digits on a PDF's first 20 pages or an EPUB's first 200 lines, where a book prints its ISBN."""
+    if book.suffix == '.epub':
+        return re.sub(r'\D', '', '\n'.join(epub_lines(book)[:200]))
+    return re.sub(r'\D', '', run('pdftotext', '-l', '20', str(book), '-'))
+
+
+@functools.cache
+def epub_lines(epub):
+    """The EPUB's text as Markdown lines, read in place."""
+    return markdown_lines(run('pandoc', '-f', 'epub', '-t', 'markdown_strict-raw_html', '--wrap=none', str(epub)))
+
+
+def markdown_lines(md):
+    """MD's lines with images dropped and links reduced to their text."""
+    md = re.sub(r'!\[[^\]]*\]\([^)]*\)[ \t]*', '', md)
+    return [re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', line) for line in md.splitlines()]
+
+
+def lines_source(name, lines):
+    """A source with a page per line, outlined by its Markdown headings."""
+    outline = [(len(m[1]), m[2], i) for i, line in enumerate(lines, 1) if (m := re.match(r'(#+) (.*)', line))]
+    return Source(name, 'lines', outline, lines)
+
+
+def book_file(books, entry):
+    """The PDF or EPUB in BOOKS that the entry's file field names, or that prints its isbn or eisbn."""
+    if 'file' in entry:
+        path = books / entry['file']
+        if not path.is_file():
+            raise Fail(f'no {path}')
+        return path
+    isbns = [entry[f] for f in ('isbn', 'eisbn') if f in entry]
+    path = next((p for p in sorted(books.glob('*.pdf')) + sorted(books.glob('*.epub'))
+                 if any(re.sub(r'\D', '', i) in front_digits(p) for i in isbns)), None)
+    if path is None:
+        raise Fail(f'no PDF or EPUB in {books} prints ISBN {" or ".join(isbns)}')
+    return path
 
 
 @functools.cache
 def source(key):
-    """KEY's source: the PDF in docs/books that prints the entry's ISBN or is named by its file field, or the page at its url."""
+    """KEY's source: the PDF or EPUB in docs/books that prints the entry's isbn or eisbn or is named by its file field, or the page at its url."""
     entry = bib().get(key)
     if entry is None:
         raise Fail(f'{key} is not in report/references.bib')
-    if 'isbn' in entry or 'file' in entry:
+    if {'isbn', 'eisbn', 'file'} & entry.keys():
         # docs/books is untracked, so a worktree has none: read the main checkout's.
-        books = git_path('--git-common-dir').parent / 'docs/books'
-        if 'file' in entry:
-            pdf = books / entry['file']
-            if not pdf.is_file():
-                raise Fail(f'no {pdf}')
-        else:
-            isbn = re.sub(r'\D', '', entry['isbn'])
-            pdf = next((p for p in sorted(books.glob('*.pdf')) if isbn in front_digits(p)), None)
-            if pdf is None:
-                raise Fail(f'no PDF in {books} prints ISBN {entry["isbn"]}')
+        pdf = book_file(git_path('--git-common-dir').parent / 'docs/books', entry)
+        if pdf.suffix == '.epub':
+            return lines_source(pdf.name, epub_lines(pdf))
         xml = run('pdftohtml', '-xml', '-i', '-q', '-stdout', '-f', '1', '-l', '1', str(pdf))
         outline, depth = [], 0
         for m in re.finditer(r'<(/?)outline>|<item page="(\d+)">(.*?)</item>', xml):
@@ -76,10 +104,8 @@ def source(key):
         return Source(pdf.name, 'PDF pp.', outline, run('pdftotext', str(pdf), '-').split('\f')[:-1])
     if 'url' in entry:
         md = run('pandoc', '-f', 'html', '-t', 'markdown_strict-raw_html', '--wrap=none', data=run('curl', '-fsSL', entry['url']))
-        lines = [re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', line) for line in md.splitlines()]
-        outline = [(len(m[1]), m[2], i) for i, line in enumerate(lines, 1) if (m := re.match(r'(#+) (.*)', line))]
-        return Source(entry['url'], 'lines', outline, lines)
-    raise Fail(f'{key} has no isbn, file or url in report/references.bib')
+        return lines_source(entry['url'], markdown_lines(md))
+    raise Fail(f'{key} has no isbn, eisbn, file or url in report/references.bib')
 
 
 def number(title):
@@ -229,6 +255,21 @@ def self_test():
     assert norm('Plan to re-\nsolve all “TBDs” ﬁrst') == norm('plan to resolve all TBDs first')
     src = Source('book', 'PDF pp.', nested, ['', 'Essential text', 'Defined: plan to resolve all TBDs first'])
     assert where(src, 'plan to resolve all TBDs first') == 'PDF pp. 3: PART I > CHAPTER 1: Essential > Defined'
+    book = lines_source('book', markdown_lines('# ![](i.jpg) Introduction\nWhy\n# 1 ![](i.jpg) START\nSee [the docs](http://x).\n'
+                                               '## ROOTS\ntext\n# 2 ![](i.jpg) DEFINE\nmore'))
+    assert book.outline[:2] == [(1, 'Introduction', 1), (1, '1 START', 3)] and book.pages[3] == 'See the docs.'
+    assert pages(book, 'ch. 1') == (3, 6)
+    with tempfile.TemporaryDirectory() as tmp:
+        epub = Path(tmp, 'book.epub')
+        run('pandoc', '-o', str(epub), '--metadata', 'title=Book', data='eISBN: 978-0-307-88791-7\n\n# 1 Start\n\nInnovation accounting works in three steps.\n')
+        assert 'Innovation accounting works in three steps.' in epub_lines(epub)
+        assert '9780307887917' in front_digits(epub)
+        assert book_file(Path(tmp), {'isbn': '978-0-307-88789-4', 'eisbn': '978-0-307-88791-7'}) == epub
+        try:
+            book_file(Path(tmp), {'isbn': '978-0-307-88789-4'})
+            raise AssertionError('a book that prints another ISBN matched')
+        except Fail:
+            pass
     print('self-test ok')
     return 0
 
