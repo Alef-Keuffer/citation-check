@@ -17,7 +17,7 @@ The sentence of the report that a citation backs, up to the citation.
 _Avoid_: Statement, assertion
 
 **Source**:
-What an entry is checked against: a PDF or EPUB in `docs/sources/` matched by the ISBN, eISBN or DOI it prints (or by the entry's `file` field), or a saved copy of the entry's web page. An EPUB is read in place, and its headings are the chapters and sections that `ch.` and `sec.` name.
+What an entry is checked against: a PDF or EPUB in `docs/sources/` matched by the ISBN, eISBN (the entry's `eisbn` field) or DOI it prints (or by the entry's `file` field), or a saved copy of the entry's web page. An EPUB is read in place, and its headings are the chapters and sections that `ch.` and `sec.` name.
 _Avoid_: Book (when papers and web pages are included), document
 
 **Locator**:

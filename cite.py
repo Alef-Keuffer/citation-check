@@ -46,6 +46,7 @@ def bib():
 def front_digits(book):
     """The digits on a PDF's first 20 pages or an EPUB's first 200 lines, where a book prints its ISBN."""
     if book.suffix == '.epub':
+        # shortcut: an EPUB that prints its ISBN past line 200 won't match; read further if one turns up.
         return re.sub(r'\D', '', '\n'.join(epub_lines(book)[:200]))
     return re.sub(r'\D', '', run('pdftotext', '-l', '20', str(book), '-'))
 
@@ -64,7 +65,7 @@ def markdown_lines(md):
 
 def lines_source(name, lines):
     """A source with a page per line, outlined by its Markdown headings."""
-    outline = [(len(m[1]), m[2], i) for i, line in enumerate(lines, 1) if (m := re.match(r'(#+) (.*)', line))]
+    outline = [(len(m[1]), m[2], i) for i, line in enumerate(lines, 1) if (m := re.match(r'(#+) +(\S.*)', line))]
     return Source(name, 'lines', outline, lines)
 
 
@@ -91,17 +92,17 @@ def source(key):
         raise Fail(f'{key} is not in report/references.bib')
     if {'isbn', 'eisbn', 'file'} & entry.keys():
         # docs/books is untracked, so a worktree has none: read the main checkout's.
-        pdf = book_file(git_path('--git-common-dir').parent / 'docs/books', entry)
-        if pdf.suffix == '.epub':
-            return lines_source(pdf.name, epub_lines(pdf))
-        xml = run('pdftohtml', '-xml', '-i', '-q', '-stdout', '-f', '1', '-l', '1', str(pdf))
+        path = book_file(git_path('--git-common-dir').parent / 'docs/books', entry)
+        if path.suffix == '.epub':
+            return lines_source(path.name, epub_lines(path))
+        xml = run('pdftohtml', '-xml', '-i', '-q', '-stdout', '-f', '1', '-l', '1', str(path))
         outline, depth = [], 0
         for m in re.finditer(r'<(/?)outline>|<item page="(\d+)">(.*?)</item>', xml):
             if m[2]:
                 outline.append((depth, html.unescape(m[3]), int(m[2])))
             else:
                 depth += -1 if m[1] else 1
-        return Source(pdf.name, 'PDF pp.', outline, run('pdftotext', str(pdf), '-').split('\f')[:-1])
+        return Source(path.name, 'PDF pp.', outline, run('pdftotext', str(path), '-').split('\f')[:-1])
     if 'url' in entry:
         md = run('pandoc', '-f', 'html', '-t', 'markdown_strict-raw_html', '--wrap=none', data=run('curl', '-fsSL', entry['url']))
         return lines_source(entry['url'], markdown_lines(md))
