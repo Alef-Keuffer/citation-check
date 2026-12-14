@@ -7,16 +7,17 @@ Usage, from anywhere in the repo:
   cite.py quote KEY LOCATOR QUOTE   exits 0 if QUOTE is verbatim in that text; otherwise says where in the source it is
   cite.py --self-test
 """
-import functools, html, os, re, subprocess, sys, unicodedata
+import functools, html, os, re, subprocess, sys, tempfile, unicodedata
 from collections import namedtuple
 from pathlib import Path
 
-# outline: (depth, title, first page) per entry, in order. HTML has a page per line.
+# outline: (depth, title, first page) per entry, in order. A web page or EPUB has a page per line.
 Source = namedtuple('Source', 'name unit outline pages')
 NUMBER = re.compile(r'(?:chapter\s+)?(\d+(?:\.\d+)*)\.?(?=[\s:]|$)', re.I)
 LOCATOR = re.compile(r'(?:chs?|secs?)\.\s*(\d+(?:\.\d+)*)(?:\s*[–-]\s*(\d+(?:\.\d+)*))?')
 SLIDES = re.compile(r'slides?\s+(\d+)(?:\s*[–-]\s*(\d+))?')  # a lecture deck: slide N is PDF page N
 CITATION = re.compile(r'\[([^\[\]]*@[^\[\]]*)\]')
+PAGE = re.compile(r'\((?:PDF )?pp?\.\s*[\divxlc][^)]*\)', re.I)  # a passage's location: (p. 71), (PDF p. 104)
 
 
 class Fail(Exception):
@@ -43,43 +44,70 @@ def bib():
 
 
 @functools.cache
-def front_digits(pdf):
-    """The digits on the PDF's first 20 pages, where a book prints its ISBN."""
-    return re.sub(r'\D', '', run('pdftotext', '-l', '20', str(pdf), '-'))
+def front_digits(book):
+    """The digits on a PDF's first 20 pages or an EPUB's first 200 lines, where a book prints its ISBN."""
+    if book.suffix == '.epub':
+        # shortcut: an EPUB that prints its ISBN past line 200 won't match; read further if one turns up.
+        return re.sub(r'\D', '', '\n'.join(epub_lines(book)[:200]))
+    return re.sub(r'\D', '', run('pdftotext', '-l', '20', str(book), '-'))
+
+
+@functools.cache
+def epub_lines(epub):
+    """The EPUB's text as Markdown lines, read in place."""
+    return markdown_lines(run('pandoc', '-f', 'epub', '-t', 'markdown_strict-raw_html', '--wrap=none', str(epub)))
+
+
+def markdown_lines(md):
+    """MD's lines with images dropped and links reduced to their text."""
+    md = re.sub(r'!\[[^\]]*\]\([^)]*\)[ \t]*', '', md)
+    return [re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', line) for line in md.splitlines()]
+
+
+def lines_source(name, lines):
+    """A source with a page per line, outlined by its Markdown headings."""
+    outline = [(len(m[1]), m[2], i) for i, line in enumerate(lines, 1) if (m := re.match(r'(#+) +(\S.*)', line))]
+    return Source(name, 'lines', outline, lines)
+
+
+def book_file(books, entry):
+    """The PDF or EPUB in BOOKS that the entry's file field names, or that prints its isbn or eisbn."""
+    if 'file' in entry:
+        path = books / entry['file']
+        if not path.is_file():
+            raise Fail(f'no {path}')
+        return path
+    isbns = [entry[f] for f in ('isbn', 'eisbn') if f in entry]
+    path = next((p for p in sorted(books.glob('*.pdf')) + sorted(books.glob('*.epub'))
+                 if any(re.sub(r'\D', '', i) in front_digits(p) for i in isbns)), None)
+    if path is None:
+        raise Fail(f'no PDF or EPUB in {books} prints ISBN {" or ".join(isbns)}')
+    return path
 
 
 @functools.cache
 def source(key):
-    """KEY's source: the PDF in docs/books that prints the entry's ISBN or is named by its file field, or the page at its url."""
+    """KEY's source: the PDF or EPUB in docs/books that prints the entry's isbn or eisbn or is named by its file field, or the page at its url."""
     entry = bib().get(key)
     if entry is None:
         raise Fail(f'{key} is not in report/references.bib')
-    if 'isbn' in entry or 'file' in entry:
+    if {'isbn', 'eisbn', 'file'} & entry.keys():
         # docs/books is untracked, so a worktree has none: read the main checkout's.
-        books = git_path('--git-common-dir').parent / 'docs/books'
-        if 'file' in entry:
-            pdf = books / entry['file']
-            if not pdf.is_file():
-                raise Fail(f'no {pdf}')
-        else:
-            isbn = re.sub(r'\D', '', entry['isbn'])
-            pdf = next((p for p in sorted(books.glob('*.pdf')) if isbn in front_digits(p)), None)
-            if pdf is None:
-                raise Fail(f'no PDF in {books} prints ISBN {entry["isbn"]}')
-        xml = run('pdftohtml', '-xml', '-i', '-q', '-stdout', '-f', '1', '-l', '1', str(pdf))
+        path = book_file(git_path('--git-common-dir').parent / 'docs/books', entry)
+        if path.suffix == '.epub':
+            return lines_source(path.name, epub_lines(path))
+        xml = run('pdftohtml', '-xml', '-i', '-q', '-stdout', '-f', '1', '-l', '1', str(path))
         outline, depth = [], 0
         for m in re.finditer(r'<(/?)outline>|<item page="(\d+)">(.*?)</item>', xml):
             if m[2]:
                 outline.append((depth, html.unescape(m[3]), int(m[2])))
             else:
                 depth += -1 if m[1] else 1
-        return Source(pdf.name, 'PDF pp.', outline, run('pdftotext', str(pdf), '-').split('\f')[:-1])
+        return Source(path.name, 'PDF pp.', outline, run('pdftotext', str(path), '-').split('\f')[:-1])
     if 'url' in entry:
         md = run('pandoc', '-f', 'html', '-t', 'markdown_strict-raw_html', '--wrap=none', data=run('curl', '-fsSL', entry['url']))
-        lines = [re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', line) for line in md.splitlines()]
-        outline = [(len(m[1]), m[2], i) for i, line in enumerate(lines, 1) if (m := re.match(r'(#+) (.*)', line))]
-        return Source(entry['url'], 'lines', outline, lines)
-    raise Fail(f'{key} has no isbn, file or url in report/references.bib')
+        return lines_source(entry['url'], markdown_lines(md))
+    raise Fail(f'{key} has no isbn, eisbn, file or url in report/references.bib')
 
 
 def number(title):
@@ -145,13 +173,26 @@ def where(src, passage):
     return f'{src.unit} {page}: ' + ' > '.join(path.values())
 
 
+def footnote(text):
+    """The footnote that TEXT starts with, ^[...], without its brackets; '' when there is none."""
+    if not text.startswith('^['):
+        return ''
+    depth = 0
+    for i, ch in enumerate(text[1:], 1):
+        depth += {'[': 1, ']': -1}.get(ch, 0)
+        if depth == 0:
+            return text[2:i]
+    return text[2:]
+
+
 def citations(line):
-    """(key, locator, claim) for each citation on LINE; the claim is its sentence up to the citation."""
+    """(key, locator, claim, note) for each citation on LINE; the claim is its sentence up to the citation, the note the footnote after it."""
     for m in CITATION.finditer(line):
         claim = re.split(r'(?<=[.!?])\s+', line[:m.start()])[-1].strip()
+        note = footnote(line[m.end():])
         for part in m[1].split(';'):
             if c := re.search(r'(?<!\w)-?@([^\s,;]+?)(?:\s*,\s*(.*?))?\s*$', part):
-                yield c[1], c[2] or '', claim
+                yield c[1], c[2] or '', claim, note
 
 
 def report_files():
@@ -167,10 +208,12 @@ def main(cmd='', *args):
         status = 0
         for path in [Path(a) for a in args] or report_files():
             for no, line in enumerate(path.read_text().splitlines(), 1):
-                for key, locator, claim in citations(line):
+                for key, locator, claim, note in citations(line):
                     cited = f'{path}:{no}: [@{key}' + (f', {locator}]' if locator else ']')
                     try:
                         src, first, last = locate(key, locator)
+                        if src.unit == 'lines' and (page := PAGE.search(note)):
+                            raise Fail(f'{src.name} has no pages to check {page[0]} against; a passage from it carries no location')
                         print(f'{cited} -> {src.name}, {src.unit} {first}-{last}\n    {claim}')
                     except Fail as e:
                         print(f'FAIL {cited}: {e}')
@@ -197,7 +240,11 @@ def main(cmd='', *args):
 
 
 def self_test():
-    assert list(citations('First. Then a claim [@a, ch. 2; see @b-c].')) == [('a', 'ch. 2', 'Then a claim'), ('b-c', '', 'Then a claim')]
+    assert list(citations('First. Then a claim [@a, ch. 2; see @b-c].')) == [('a', 'ch. 2', 'Then a claim', ''), ('b-c', '', 'Then a claim', '')]
+    noted = list(citations('A claim [@r]^["Steps [sic]: first." (p. 117)]. Next [@s]^["x"].'))
+    assert [n for *_, n in noted] == ['"Steps [sic]: first." (p. 117)', '"x"']
+    note = noted[0][3]
+    assert note == '"Steps [sic]: first." (p. 117)' and PAGE.search(note) and PAGE.search('"x" (PDF p. 4)') and not PAGE.search('"see p. 4 of it"')
     assert not list(citations('Mail [me@x.org] about Table \\ref{tab:x}.'))
     flat = [(1, '2 Decomposition', 10), (1, '2.1 What', 10), (1, '2.1.1 Why', 11), (1, '2.2 Defining', 14),
             (1, 'Summary', 20), (1, '3 IPC', 22)]
@@ -229,6 +276,21 @@ def self_test():
     assert norm('Plan to re-\nsolve all “TBDs” ﬁrst') == norm('plan to resolve all TBDs first')
     src = Source('book', 'PDF pp.', nested, ['', 'Essential text', 'Defined: plan to resolve all TBDs first'])
     assert where(src, 'plan to resolve all TBDs first') == 'PDF pp. 3: PART I > CHAPTER 1: Essential > Defined'
+    book = lines_source('book', markdown_lines('# ![](i.jpg) Introduction\nWhy\n# 1 ![](i.jpg) START\nSee [the docs](http://x).\n'
+                                               '## ROOTS\ntext\n# 2 ![](i.jpg) DEFINE\nmore'))
+    assert book.outline[:2] == [(1, 'Introduction', 1), (1, '1 START', 3)] and book.pages[3] == 'See the docs.'
+    assert pages(book, 'ch. 1') == (3, 6)
+    with tempfile.TemporaryDirectory() as tmp:
+        epub = Path(tmp, 'book.epub')
+        run('pandoc', '-o', str(epub), '--metadata', 'title=Book', data='eISBN: 978-0-307-88791-7\n\n# 1 Start\n\nInnovation accounting works in three steps.\n')
+        assert 'Innovation accounting works in three steps.' in epub_lines(epub)
+        assert '9780307887917' in front_digits(epub)
+        assert book_file(Path(tmp), {'isbn': '978-0-307-88789-4', 'eisbn': '978-0-307-88791-7'}) == epub
+        try:
+            book_file(Path(tmp), {'isbn': '978-0-307-88789-4'})
+            raise AssertionError('a book that prints another ISBN matched')
+        except Fail:
+            pass
     print('self-test ok')
     return 0
 
