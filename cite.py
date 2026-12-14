@@ -17,6 +17,7 @@ NUMBER = re.compile(r'(?:chapter\s+)?(\d+(?:\.\d+)*)\.?(?=[\s:]|$)', re.I)
 LOCATOR = re.compile(r'(?:chs?|secs?)\.\s*(\d+(?:\.\d+)*)(?:\s*[–-]\s*(\d+(?:\.\d+)*))?')
 SLIDES = re.compile(r'slides?\s+(\d+)(?:\s*[–-]\s*(\d+))?')  # a lecture deck: slide N is PDF page N
 CITATION = re.compile(r'\[([^\[\]]*@[^\[\]]*)\]')
+PAGE = re.compile(r'\((?:PDF )?pp?\.\s*[\divxlc][^)]*\)', re.I)  # a passage's location: (p. 71), (PDF p. 104)
 
 
 class Fail(Exception):
@@ -172,13 +173,26 @@ def where(src, passage):
     return f'{src.unit} {page}: ' + ' > '.join(path.values())
 
 
+def footnote(text):
+    """The footnote that TEXT starts with, ^[...], without its brackets; '' when there is none."""
+    if not text.startswith('^['):
+        return ''
+    depth = 0
+    for i, ch in enumerate(text[1:], 1):
+        depth += {'[': 1, ']': -1}.get(ch, 0)
+        if depth == 0:
+            return text[2:i]
+    return text[2:]
+
+
 def citations(line):
-    """(key, locator, claim) for each citation on LINE; the claim is its sentence up to the citation."""
+    """(key, locator, claim, note) for each citation on LINE; the claim is its sentence up to the citation, the note the footnote after it."""
     for m in CITATION.finditer(line):
         claim = re.split(r'(?<=[.!?])\s+', line[:m.start()])[-1].strip()
+        note = footnote(line[m.end():])
         for part in m[1].split(';'):
             if c := re.search(r'(?<!\w)-?@([^\s,;]+?)(?:\s*,\s*(.*?))?\s*$', part):
-                yield c[1], c[2] or '', claim
+                yield c[1], c[2] or '', claim, note
 
 
 def report_files():
@@ -194,10 +208,12 @@ def main(cmd='', *args):
         status = 0
         for path in [Path(a) for a in args] or report_files():
             for no, line in enumerate(path.read_text().splitlines(), 1):
-                for key, locator, claim in citations(line):
+                for key, locator, claim, note in citations(line):
                     cited = f'{path}:{no}: [@{key}' + (f', {locator}]' if locator else ']')
                     try:
                         src, first, last = locate(key, locator)
+                        if src.unit == 'lines' and (page := PAGE.search(note)):
+                            raise Fail(f'{src.name} has no pages to check {page[0]} against; a passage from it carries no location')
                         print(f'{cited} -> {src.name}, {src.unit} {first}-{last}\n    {claim}')
                     except Fail as e:
                         print(f'FAIL {cited}: {e}')
@@ -224,7 +240,11 @@ def main(cmd='', *args):
 
 
 def self_test():
-    assert list(citations('First. Then a claim [@a, ch. 2; see @b-c].')) == [('a', 'ch. 2', 'Then a claim'), ('b-c', '', 'Then a claim')]
+    assert list(citations('First. Then a claim [@a, ch. 2; see @b-c].')) == [('a', 'ch. 2', 'Then a claim', ''), ('b-c', '', 'Then a claim', '')]
+    noted = list(citations('A claim [@r]^["Steps [sic]: first." (p. 117)]. Next [@s]^["x"].'))
+    assert [n for *_, n in noted] == ['"Steps [sic]: first." (p. 117)', '"x"']
+    note = noted[0][3]
+    assert note == '"Steps [sic]: first." (p. 117)' and PAGE.search(note) and PAGE.search('"x" (PDF p. 4)') and not PAGE.search('"see p. 4 of it"')
     assert not list(citations('Mail [me@x.org] about Table \\ref{tab:x}.'))
     flat = [(1, '2 Decomposition', 10), (1, '2.1 What', 10), (1, '2.1.1 Why', 11), (1, '2.2 Defining', 14),
             (1, 'Summary', 20), (1, '3 IPC', 22)]

@@ -19,4 +19,5 @@
 - An EPUB's ISBN is read from its first 200 lines, where the three EPUBs at hand print it (lines 21–94).
 - The `ries2011` entry needs `eisbn = {978-0-307-88791-7}`, and its two passages drop `(p. 117)` and `(p. 76)`.
 - A `p.` locator can't be checked against an EPUB.
+- `cite.py list` fails a citation of an EPUB or web source whose footnote gives a passage a page, `(p. 117)` or `(PDF p. 4)`, so an unchecked page can't pass.
 - `cite.py` reads books from `docs/books`, as it did before this change; ADR-0003 and GLOSSARY.md name the planned directory `docs/sources/`. The two meet when acquire is built.
