@@ -15,6 +15,7 @@ from pathlib import Path
 Source = namedtuple('Source', 'name unit outline pages')
 NUMBER = re.compile(r'(?:chapter\s+)?(\d+(?:\.\d+)*)\.?(?=[\s:]|$)', re.I)
 LOCATOR = re.compile(r'(?:chs?|secs?)\.\s*(\d+(?:\.\d+)*)(?:\s*[–-]\s*(\d+(?:\.\d+)*))?')
+PAGES = re.compile(r'(?:\s*,\s*)?pp?\.\s*(\d+)(?:\s*[–-]\s*(\d+))?')  # printed pages, after a section or alone
 SLIDES = re.compile(r'slides?\s+(\d+)(?:\s*[–-]\s*(\d+))?')  # a lecture deck: slide N is PDF page N
 CITATION = re.compile(r'\[([^\[\]]*@[^\[\]]*)\]')
 PAGE = re.compile(r'\((?:PDF )?pp?\.\s*[\divxlc][^)]*\)', re.I)  # a passage's location: (p. 71), (PDF p. 104)
@@ -132,6 +133,30 @@ def span(outline, n, end, exact):
     return first, end
 
 
+def section(src, n, exact):
+    """First and last page of section N of SRC. A PDF outline may stop above it, as 29148's stops at 5.2.8:
+    then it is found under its parent by its number on a line of its own, and ends where the next heading not under it starts."""
+    try:
+        return span(src.outline, n, len(src.pages), exact)
+    except Fail:
+        if exact or '.' not in n:
+            raise
+    first, last = section(src, n.rsplit('.', 1)[0], exact)
+    start = None
+    for page in range(first, last + 1):
+        for line in src.pages[page - 1].splitlines():
+            m = line.strip(' \ufeff')
+            if not re.fullmatch(r'\d+(?:\.\d+)+', m):
+                continue
+            if start is None and m == n:
+                start = page
+            elif start is not None and not (m + '.').startswith(n + '.'):
+                return start, page
+    if start is None:
+        raise Fail(f'the source has no chapter or section {n}')
+    return start, last
+
+
 def pages(src, locator):
     """The first and last page of SRC that LOCATOR cites: all of it when there is no locator."""
     end = len(src.pages)
@@ -142,11 +167,34 @@ def pages(src, locator):
         if not 1 <= first <= last <= end:
             raise Fail(f'the source has slides 1-{end}')
         return first, last
-    m = LOCATOR.fullmatch(locator.strip())
-    if not m:
-        raise Fail(f'cite.py reads only ch., chs., sec., secs., slide and slides; find "{locator}" in `cite.py text`')
-    exact = src.unit == 'lines'
-    return span(src.outline, m[1], end, exact)[0], span(src.outline, m[2] or m[1], end, exact)[1]
+    loc = locator.strip()
+    sec = LOCATOR.match(loc)
+    rest = loc[sec.end():] if sec else loc
+    page = PAGES.fullmatch(rest) if rest else None
+    if rest and not page:
+        raise Fail(f'cite.py reads only ch., chs., sec., secs., p., pp., slide and slides; find "{locator}" in `cite.py text`')
+    first, last = 1, end
+    if sec:
+        exact = src.unit == 'lines'
+        first, last = section(src, sec[1], exact)[0], section(src, sec[2] or sec[1], exact)[1]
+    if page:
+        if src.unit == 'lines':
+            raise Fail(f'{src.name} has no printed pages')
+        pfirst, plast = printed(src, page[1]), printed(src, page[2] or page[1])
+        if not first <= pfirst <= plast <= last:
+            raise Fail(f'{page[0].lstrip(", ")} is not in {sec[0]}, which is {src.unit} {first}-{last}')
+        first, last = pfirst, plast
+    return first, last
+
+
+def printed(src, n):
+    """The PDF page that prints page number N in its running header or footer."""
+    # shortcut: reads arabic numbers only; front matter's roman pages need a roman parser if cited.
+    for i, text in enumerate(src.pages, 1):
+        lines = [line for line in (line.strip(' \ufeff') for line in text.splitlines()) if line]
+        if n in lines[:3] + lines[-3:]:
+            return i
+    raise Fail(f'the source prints no page {n}')
 
 
 def locate(key, locator=''):
@@ -273,6 +321,27 @@ def self_test():
         raise AssertionError('a missing slide resolved')
     except Fail:
         pass
+    # A standard whose outline stops at three levels and that prints its page numbers in the footer.
+    std = Source('std', 'PDF pp.', [(1, '5 Concepts', 1), (2, '5.2 Requirements', 1), (3, '5.2.8 Attributes', 2),
+                                    (3, '5.2.9 Next', 4), (1, '6 Processes', 5), (3, '6.4.3 Activities', 5)],
+                 ['ISO\n5.2.7\nLanguage\n9', 'ISO\n5.2.8\nAttributes\n5.2.8.1\nGeneral, see 5.2.8.2\n10',
+                  'ISO\nUnique.\n5.2.8.2\nIdentification\n11', 'ISO\n5.2.8.3\nPriority\n5.2.9\nNext\n12',
+                  'ISO\n6.4.3\nActivities\n6.4.3.5\nVerify\n13', 'ISO\nmore\n14'])
+    assert pages(std, 'sec. 5.2.8') == (2, 4)
+    assert pages(std, 'sec. 5.2.8.1') == (2, 3)
+    assert pages(std, 'sec. 5.2.8.2') == (3, 4)
+    assert pages(std, 'sec. 5.2.8.3') == (4, 4)
+    assert pages(std, 'sec. 6.4.3.5') == (5, 6)
+    assert pages(std, 'p. 11') == (3, 3)
+    assert pages(std, 'pp. 11–12') == (3, 4)
+    assert pages(std, 'sec. 5.2.8.2, p. 11') == (3, 3)
+    assert pages(std, 'sec. 6.4.3.5, pp. 13-14') == (5, 6)
+    for missing in ('p. 15', 'sec. 5.2.8.4', 'sec. 5.2.8.2, p. 9', 'sec. 5.2.8.2 p. 11 and on'):
+        try:
+            pages(std, missing)
+            raise AssertionError(f'{missing} resolved')
+        except Fail:
+            pass
     assert norm('Plan to re-\nsolve all “TBDs” ﬁrst') == norm('plan to resolve all TBDs first')
     src = Source('book', 'PDF pp.', nested, ['', 'Essential text', 'Defined: plan to resolve all TBDs first'])
     assert where(src, 'plan to resolve all TBDs first') == 'PDF pp. 3: PART I > CHAPTER 1: Essential > Defined'
@@ -280,6 +349,11 @@ def self_test():
                                                '## ROOTS\ntext\n# 2 ![](i.jpg) DEFINE\nmore'))
     assert book.outline[:2] == [(1, 'Introduction', 1), (1, '1 START', 3)] and book.pages[3] == 'See the docs.'
     assert pages(book, 'ch. 1') == (3, 6)
+    try:
+        pages(book, 'ch. 1, p. 4')
+        raise AssertionError('a page resolved in a source with no printed pages')
+    except Fail:
+        pass
     with tempfile.TemporaryDirectory() as tmp:
         epub = Path(tmp, 'book.epub')
         run('pandoc', '-o', str(epub), '--metadata', 'title=Book', data='eISBN: 978-0-307-88791-7\n\n# 1 Start\n\nInnovation accounting works in three steps.\n')
