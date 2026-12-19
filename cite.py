@@ -8,7 +8,7 @@ Usage, from anywhere in the repo:
   cite.py --self-test
 """
 import functools, html, os, re, subprocess, sys, tempfile, unicodedata
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 
 # outline: (depth, title, first page) per entry, in order. A web page or EPUB has a page per line.
@@ -190,11 +190,23 @@ def pages(src, locator):
 def printed(src, n):
     """The PDF page that prints page number N in its running header or footer."""
     # shortcut: reads arabic numbers only; front matter's roman pages need a roman parser if cited.
-    for i, text in enumerate(src.pages, 1):
-        lines = [line for line in (line.strip(' \ufeff') for line in text.splitlines()) if line]
-        if n in lines[:3] + lines[-3:]:
-            return i
-    raise Fail(f'the source prints no page {n}')
+    numbers = {i: int(p) for i, text in enumerate(src.pages, 1) if (p := page_number(text))}
+    hits = [i for i, p in numbers.items() if p == int(n)]
+    if not hits:
+        raise Fail(f'the source prints no page {n}')
+    # A contents page also shows numbers; the true page sits at the offset most pages share.
+    offsets = Counter(i - p for i, p in numbers.items())
+    return max(hits, key=lambda i: offsets[i - int(n)])
+
+
+def page_number(text):
+    """The page number TEXT prints: the standalone number nearest its top or bottom edge, footer first, or None."""
+    lines = [line for line in (line.strip(' \ufeff') for line in text.splitlines()) if line]
+    # Extraction can drop the footer's number a few lines into the page, so look 4 lines deep.
+    for line in [edge[d] for d in range(min(4, len(lines))) for edge in (lines[::-1], lines)]:
+        if line.isdecimal():
+            return line
+    return None
 
 
 def locate(key, locator=''):
@@ -342,6 +354,12 @@ def self_test():
             raise AssertionError(f'{missing} resolved')
         except Fail:
             pass
+    # Text extraction can drop the footer's page number into the page's last lines, above a list item.
+    deep = Source('deep', 'PDF pp.', [], ['Body, see clause 4\n3\nmore\n7', 'Body\nlist:\na)\n8\nname;\n﻿\n© Org\n© Org'])
+    assert pages(deep, 'p. 8') == (2, 2)
+    # A table of contents lists page numbers on lines of their own; the page that prints the number is the one in sequence.
+    toc = Source('toc', 'PDF pp.', [], ['Contents\nScope 1\nTerms\n3', 'Foreword', 'Body\n1', 'Body\n2', 'Body\n3'])
+    assert pages(toc, 'p. 3') == (5, 5)
     assert norm('Plan to re-\nsolve all “TBDs” ﬁrst') == norm('plan to resolve all TBDs first')
     src = Source('book', 'PDF pp.', nested, ['', 'Essential text', 'Defined: plan to resolve all TBDs first'])
     assert where(src, 'plan to resolve all TBDs first') == 'PDF pp. 3: PART I > CHAPTER 1: Essential > Defined'
